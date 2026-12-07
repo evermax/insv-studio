@@ -54,6 +54,22 @@ fn srgb_to_linear(c: vec3f) -> vec3f {
 }
 
 fn shade(ndc: vec2f) -> vec3f {
+    if ALIGN_DEBUG > 1.5 {
+        // Data image: column = sector; rows from the top: dβ, dφ (0.5 ± offset/±4 steps·…),
+        // confidence weight, and a reference ramp for undoing the output transfer.
+        let s = clamp(i32((ndc.x * 0.5 + 0.5) * f32(SECTORS)), 0, i32(SECTORS) - 1);
+        let row = clamp(i32((0.5 - ndc.y * 0.5) * 4.0), 0, 3);
+        let o = textureLoad(offsets, vec2i(s, 0), 0);
+        let range = 8.0 * ALIGN_STEP;
+        var v = 0.0;
+        switch row {
+            case 0: { v = 0.5 + 0.5 * o.x / range; }
+            case 1: { v = 0.5 + 0.5 * o.y / range; }
+            case 2: { v = o.w; }
+            default: { v = (f32(s) + 0.5) / f32(SECTORS); }
+        }
+        return vec3f(clamp(v, 0.0, 1.0));
+    }
     let r = view_ray(ndc);
     if r.w == 0.0 {
         return vec3f(0.0);
@@ -64,7 +80,7 @@ fn shade(ndc: vec2f) -> vec3f {
         if abs(c.y) < 0.06 {
             let x = c.x * f32(SECTORS) - 0.5;
             let o = textureLoad(offsets, vec2i((i32(floor(x)) + i32(SECTORS)) % i32(SECTORS), 0), 0);
-            return vec3f(abs(o.x) / (8.0 * ALIGN_STEP), abs(o.y) / (8.0 * ALIGN_STEP), o.w);
+            return vec3f(0.5 + 0.5 * o.x / (8.0 * ALIGN_STEP), 0.5 + 0.5 * o.y / (8.0 * ALIGN_STEP), o.w);
         }
     }
     let a = sample_lens(0u, luma0, chroma0, body);

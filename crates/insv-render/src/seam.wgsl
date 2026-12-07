@@ -129,8 +129,9 @@ fn cost_at(s: i32, i: i32, j: i32) -> f32 {
     return textureLoad(input, vec2i(s, j * i32(ALIGN_N) + i), 0).x;
 }
 
-// Best offset per sector (sub-step parabola fit), kept only where the patch
-// has texture and the match is distinct; smoothed in time.
+// Best offset per sector (sub-step parabola fit), this frame only:
+// (dβ, dφ, match quality, 1 if trustworthy: textured, well correlated and
+// distinct, else 0).
 @fragment
 fn fs_align_reduce(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let s = i32(pos.x);
@@ -153,12 +154,9 @@ fn fs_align_reduce(@builtin(position) pos: vec4f) -> @location(0) vec4f {
             worst = max(worst, select(v.x, 0.0, v.x > 1.9));
         }
     }
-    let previous = textureLoad(offsets, vec2i(s, 0), 0);
-    // A trustworthy match: well correlated, and clearly better than elsewhere.
     let ok = texture_ok && best < 0.35 && worst - best > 0.15 && bi > 0 && bi < n - 1 && bj > 0 && bj < n - 1;
     if !ok {
-        // Keep the last offset, slowly letting go of it.
-        return vec4f(previous.xy, previous.z, previous.w * 0.97);
+        return vec4f(0.0, 0.0, 1.0 - best, 0.0);
     }
     let ci = cost_at(s, bi, bj);
     let l = cost_at(s, bi - 1, bj);
@@ -169,9 +167,84 @@ fn fs_align_reduce(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let fj = 0.5 * (d - t) / max(d - 2.0 * ci + t, 1e-6);
     let half = f32(ALIGN_N - 1u) * 0.5;
     let o = vec2f(f32(bi) + clamp(fi, -0.5, 0.5) - half, f32(bj) + clamp(fj, -0.5, 0.5) - half) * ALIGN_STEP;
-    let fresh = a.reset > 0.5 || previous.w < 0.05;
-    let rate = select(0.25, 1.0, fresh);
-    // Confidence-weighted running average: a faded previous offset weighs less.
-    let w = mix(previous.w, 1.0, rate);
-    return vec4f((previous.xy * previous.w * (1.0 - rate) + o * rate) / max(w, 1e-3), 1.0 - best, w);
+    return vec4f(o, 1.0 - best, 1.0);
+}
+
+// Global seam model: what a calibration error looks like around the seam,
+// dβ and dφ each as c0 + c1·cos(az) + c2·sin(az) (rotation, decentring and
+// scale errors), fitted to this frame's trustworthy sectors with a pull towards
+// the previous model (so a few sectors can't swing it), and smoothed slowly in
+// time. Sectors keep a local residual on top, bounded and faded where unmeasured.
+const FIT_PRIOR: f32 = 2.0;
+const FIT_RATE: f32 = 0.05;
+const LOCAL_RATE: f32 = 0.25;
+const LOCAL_RELEASE: f32 = 0.06;
+const MAX_LOCAL: f32 = 0.026; // 1.5°
+
+fn solve3(m: mat3x3f, b: vec3f) -> vec3f {
+    let d = determinant(m);
+    if abs(d) < 1e-9 {
+        return vec3f(0.0);
+    }
+    return vec3f(
+        determinant(mat3x3f(b, m[1], m[2])),
+        determinant(mat3x3f(m[0], b, m[2])),
+        determinant(mat3x3f(m[0], m[1], b)),
+    ) / d;
+}
+
+@fragment
+fn fs_align_fit(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let x = i32(pos.x);
+    let ns = i32(SECTORS);
+    let prev_a = textureLoad(offsets, vec2i(ns, 0), 0);
+    let prev_b = textureLoad(offsets, vec2i(ns + 1, 0), 0);
+    let fresh = a.reset > 0.5 || prev_a.w < 0.5;
+    // Weighted least squares with a ridge towards the previous model (none
+    // when starting afresh: then only enough sectors make a model).
+    let prior = select(FIT_PRIOR, 1e-3, fresh);
+    var m = mat3x3f(vec3f(prior, 0.0, 0.0), vec3f(0.0, prior, 0.0), vec3f(0.0, 0.0, prior));
+    var rb = prior * select(prev_a.xyz, vec3f(0.0), fresh);
+    var rp = prior * select(prev_b.xyz, vec3f(0.0), fresh);
+    var count = 0.0;
+    for (var s = 0; s < ns; s++) {
+        let v = textureLoad(input, vec2i(s, 0), 0);
+        if v.w < 0.5 {
+            continue;
+        }
+        let az = TAU * (f32(s) + 0.5) / f32(SECTORS);
+        let f = vec3f(1.0, cos(az), sin(az));
+        m += mat3x3f(f * f.x, f * f.y, f * f.z);
+        rb += f * v.x;
+        rp += f * v.y;
+        count += 1.0;
+    }
+    var ga = prev_a.xyz;
+    var gb = prev_b.xyz;
+    var conf = prev_a.w;
+    if count >= 6.0 || (!fresh && count >= 1.0) {
+        let rate = select(FIT_RATE, 1.0, fresh);
+        ga = mix(prev_a.xyz, solve3(m, rb), rate);
+        gb = mix(prev_b.xyz, solve3(m, rp), rate);
+        conf = 1.0;
+    }
+    if x == ns {
+        return vec4f(ga, conf);
+    }
+    if x == ns + 1 {
+        return vec4f(gb, conf);
+    }
+    let az = TAU * (f32(x) + 0.5) / f32(SECTORS);
+    let f = vec3f(1.0, cos(az), sin(az));
+    let model = vec2f(dot(ga, f), dot(gb, f));
+    // Local residual over the model: follows a trustworthy measurement,
+    // otherwise eases back to the model.
+    let previous = textureLoad(offsets, vec2i(x, 0), 0);
+    let prev_local = select(previous.xy - vec2f(dot(prev_a.xyz, f), dot(prev_b.xyz, f)), vec2f(0.0), fresh);
+    let v = textureLoad(input, vec2i(x, 0), 0);
+    var local = mix(prev_local, vec2f(0.0), LOCAL_RELEASE);
+    if v.w > 0.5 {
+        local = mix(prev_local, clamp(v.xy - model, vec2f(-MAX_LOCAL), vec2f(MAX_LOCAL)), select(LOCAL_RATE, 1.0, fresh));
+    }
+    return vec4f(model + local, v.z, conf);
 }

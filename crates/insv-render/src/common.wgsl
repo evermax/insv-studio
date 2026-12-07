@@ -58,9 +58,11 @@ const COLS: u32 = 512u;
 const SECTORS: u32 = 32u;
 const ALIGN_N: u32 = 17u;
 // Candidate offset step ALIGN_STEP (radians) is injected: ±8 steps of 0.5° by default.
-// The alignment warp fades out between these elevations from the seam (rad).
+// The alignment warp fades out between these elevations from the seam (rad):
+// the global model (smooth, so spread wide) and the local residual.
 const ALIGN_FADE0: f32 = 0.07;
-const ALIGN_FADE1: f32 = 0.26;
+const ALIGN_GLOBAL_FADE1: f32 = 0.7;
+const ALIGN_LOCAL_FADE1: f32 = 0.21;
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -148,7 +150,16 @@ fn seam_coords(body: vec3f) -> vec2f {
     return vec2f(phi, asin(clamp(dot(r, u.seam_axis.xyz), -1.0, 1.0)));
 }
 
-// Measured seam offset (dβ, dφ radians) at azimuth `phi`, between sectors.
+// Seam offset (dβ, dφ radians) at azimuth `phi`: the global model, and the
+// local residual on top of it (interpolated between sectors).
+fn seam_model(phi: f32) -> vec2f {
+    let ga = textureLoad(offsets, vec2i(i32(SECTORS), 0), 0);
+    let gb = textureLoad(offsets, vec2i(i32(SECTORS) + 1, 0), 0);
+    let az = TAU * phi;
+    let f = vec3f(1.0, cos(az), sin(az));
+    return vec2f(dot(ga.xyz, f), dot(gb.xyz, f)) * ga.w;
+}
+
 fn seam_offset(phi: f32) -> vec2f {
     let x = phi * f32(SECTORS) - 0.5;
     let s0 = i32(floor(x));
@@ -162,10 +173,12 @@ fn seam_offset(phi: f32) -> vec2f {
 // moves half the measured offset towards the other, so they meet in between.
 fn aligned(k: u32, body: vec3f) -> vec3f {
     let c = seam_coords(body);
-    let fade = 1.0 - smoothstep(ALIGN_FADE0, ALIGN_FADE1, abs(c.y));
-    if fade <= 0.0 {
+    let fade_global = 1.0 - smoothstep(ALIGN_FADE0, ALIGN_GLOBAL_FADE1, abs(c.y));
+    if fade_global <= 0.0 {
         return body;
     }
-    let o = seam_offset(c.x) * fade * select(0.5, -0.5, k == 0u);
+    let fade_local = 1.0 - smoothstep(ALIGN_FADE0, ALIGN_LOCAL_FADE1, abs(c.y));
+    let model = seam_model(c.x);
+    let o = (model * fade_global + (seam_offset(c.x) - model) * fade_local) * select(0.5, -0.5, k == 0u);
     return seam_dir(c.x + o.y / TAU, c.y + o.x);
 }

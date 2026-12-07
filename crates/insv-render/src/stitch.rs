@@ -40,7 +40,8 @@ const COLOUR: usize = 0;
 const REDUCE: usize = 1;
 const ALIGN: usize = 2;
 const ALIGN_REDUCE: usize = 3;
-const PASSES: usize = 4;
+const ALIGN_FIT: usize = 4;
+const PASSES: usize = 5;
 
 impl Analysis {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, view_layout: &wgpu::BindGroupLayout) -> Self {
@@ -71,13 +72,16 @@ impl Analysis {
         // Seam alignment: matching cost per (sector, candidate offset), and the
         // chosen offset per sector (dβ, dφ radians, confidence, valid).
         let cost = texture("seam alignment cost", F::Rgba32Float, SECTORS, ALIGN_N * ALIGN_N, U::empty());
-        let offsets = texture("seam offsets", F::Rgba32Float, SECTORS, 1, U::COPY_DST);
-        let offsets_next = texture("seam offsets next", F::Rgba32Float, SECTORS, 1, U::COPY_SRC);
-        let zero = vec![0f32; SECTORS as usize * 4];
+        // This frame's measurement per sector, then the offsets in use: per
+        // sector, plus the global seam model (two columns, see `seam.wgsl`).
+        let measured = texture("seam alignment measured", F::Rgba32Float, SECTORS, 1, U::empty());
+        let offsets = texture("seam offsets", F::Rgba32Float, SECTORS + 2, 1, U::COPY_DST);
+        let offsets_next = texture("seam offsets next", F::Rgba32Float, SECTORS + 2, 1, U::COPY_SRC);
+        let zero = vec![0f32; (SECTORS + 2) as usize * 4];
         queue.write_texture(
             offsets.as_image_copy(),
             bytemuck::cast_slice(&zero),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SECTORS * 16), rows_per_image: Some(1) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((SECTORS + 2) * 16), rows_per_image: Some(1) },
             offsets.size(),
         );
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
@@ -122,7 +126,7 @@ impl Analysis {
         // The colour pass reads no input (but its bind group needs a texture
         // other than its target); the reduction reads its statistics.
         let unused = texture("unused input", F::Rgba32Float, 1, 1, U::empty());
-        let inputs = [input(&unused), input(&stats), input(&unused), input(&cost)];
+        let inputs = [input(&unused), input(&stats), input(&unused), input(&cost), input(&measured)];
 
         let source = format!("{}{}\n{}", crate::vignette_consts(), include_str!("common.wgsl"), include_str!("seam.wgsl"));
         let shader =
@@ -155,8 +159,9 @@ impl Analysis {
             pipeline("fs_reduce", F::Rgba32Float),
             pipeline("fs_align", F::Rgba32Float),
             pipeline("fs_align_reduce", F::Rgba32Float),
+            pipeline("fs_align_fit", F::Rgba32Float),
         ];
-        let targets = [view(&stats), view(&gains_next), view(&cost), view(&offsets_next)];
+        let targets = [view(&stats), view(&gains_next), view(&cost), view(&measured), view(&offsets_next)];
         Self {
             gains_view: view(&gains),
             gains,
@@ -199,6 +204,7 @@ impl Analysis {
         if align_enabled() {
             run(encoder, ALIGN, SECTORS, ALIGN_N * ALIGN_N);
             run(encoder, ALIGN_REDUCE, SECTORS, 1);
+            run(encoder, ALIGN_FIT, SECTORS + 2, 1);
             encoder.copy_texture_to_texture(self.offsets_next.as_image_copy(), self.offsets.as_image_copy(), self.offsets.size());
         }
         run(encoder, COLOUR, COLS, 2);
