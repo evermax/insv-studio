@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Seam analysis grid (must match `common.wgsl`).
 pub const COLS: u32 = 512;
+/// Seam colour correction per azimuth sector, plus one whole-seam column (must match `common.wgsl`).
+pub const SECTORS: u32 = 32;
+/// Seam alignment search: candidate offsets per axis (must match `common.wgsl`).
+pub const ALIGN_N: u32 = 17;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -21,6 +25,9 @@ pub(crate) struct Analysis {
     pub gains_view: wgpu::TextureView,
     gains: wgpu::Texture,
     gains_next: wgpu::Texture,
+    pub offsets_view: wgpu::TextureView,
+    offsets: wgpu::Texture,
+    offsets_next: wgpu::Texture,
     targets: [wgpu::TextureView; PASSES],
     pipelines: [wgpu::RenderPipeline; PASSES],
     inputs: [wgpu::BindGroup; PASSES],
@@ -31,7 +38,9 @@ pub(crate) struct Analysis {
 
 const COLOUR: usize = 0;
 const REDUCE: usize = 1;
-const PASSES: usize = 2;
+const ALIGN: usize = 2;
+const ALIGN_REDUCE: usize = 3;
+const PASSES: usize = 4;
 
 impl Analysis {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, view_layout: &wgpu::BindGroupLayout) -> Self {
@@ -49,15 +58,27 @@ impl Analysis {
         };
         use wgpu::{TextureFormat as F, TextureUsages as U};
         let stats = texture("seam colour", F::Rgba32Float, COLS, 2, U::empty());
-        let gains = texture("seam gains", F::Rgba32Float, 2, 1, U::COPY_DST);
-        let gains_next = texture("seam gains next", F::Rgba32Float, 2, 1, U::COPY_SRC);
+        let gains = texture("seam gains", F::Rgba32Float, SECTORS + 1, 2, U::COPY_DST);
+        let gains_next = texture("seam gains next", F::Rgba32Float, SECTORS + 1, 2, U::COPY_SRC);
         // Identity colour correction until measured.
-        let identity: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let identity: Vec<f32> = (0..(SECTORS + 1) * 2).flat_map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
         queue.write_texture(
             gains.as_image_copy(),
             bytemuck::cast_slice(&identity),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32), rows_per_image: Some(1) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((SECTORS + 1) * 16), rows_per_image: Some(2) },
             gains.size(),
+        );
+        // Seam alignment: matching cost per (sector, candidate offset), and the
+        // chosen offset per sector (dβ, dφ radians, confidence, valid).
+        let cost = texture("seam alignment cost", F::Rgba32Float, SECTORS, ALIGN_N * ALIGN_N, U::empty());
+        let offsets = texture("seam offsets", F::Rgba32Float, SECTORS, 1, U::COPY_DST);
+        let offsets_next = texture("seam offsets next", F::Rgba32Float, SECTORS, 1, U::COPY_SRC);
+        let zero = vec![0f32; SECTORS as usize * 4];
+        queue.write_texture(
+            offsets.as_image_copy(),
+            bytemuck::cast_slice(&zero),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SECTORS * 16), rows_per_image: Some(1) },
+            offsets.size(),
         );
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
 
@@ -101,9 +122,9 @@ impl Analysis {
         // The colour pass reads no input (but its bind group needs a texture
         // other than its target); the reduction reads its statistics.
         let unused = texture("unused input", F::Rgba32Float, 1, 1, U::empty());
-        let inputs = [input(&unused), input(&stats)];
+        let inputs = [input(&unused), input(&stats), input(&unused), input(&cost)];
 
-        let source = format!("{}\n{}", include_str!("common.wgsl"), include_str!("seam.wgsl"));
+        let source = format!("{}{}\n{}", crate::vignette_consts(), include_str!("common.wgsl"), include_str!("seam.wgsl"));
         let shader =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("seam"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -129,9 +150,26 @@ impl Analysis {
                 cache: None,
             })
         };
-        let pipelines = [pipeline("fs_colour", F::Rgba32Float), pipeline("fs_reduce", F::Rgba32Float)];
-        let targets = [view(&stats), view(&gains_next)];
-        Self { gains_view: view(&gains), gains, gains_next, targets, pipelines, inputs, params, last: AtomicUsize::new(usize::MAX) }
+        let pipelines = [
+            pipeline("fs_colour", F::Rgba32Float),
+            pipeline("fs_reduce", F::Rgba32Float),
+            pipeline("fs_align", F::Rgba32Float),
+            pipeline("fs_align_reduce", F::Rgba32Float),
+        ];
+        let targets = [view(&stats), view(&gains_next), view(&cost), view(&offsets_next)];
+        Self {
+            gains_view: view(&gains),
+            gains,
+            gains_next,
+            offsets_view: view(&offsets),
+            offsets,
+            offsets_next,
+            targets,
+            pipelines,
+            inputs,
+            params,
+            last: AtomicUsize::new(usize::MAX),
+        }
     }
 
     /// Records the analysis of the current frame (`index`), whose lens
@@ -158,8 +196,18 @@ impl Analysis {
             p.set_bind_group(1, &self.inputs[pass], &[]);
             p.draw(0..3, 0..1);
         };
+        if align_enabled() {
+            run(encoder, ALIGN, SECTORS, ALIGN_N * ALIGN_N);
+            run(encoder, ALIGN_REDUCE, SECTORS, 1);
+            encoder.copy_texture_to_texture(self.offsets_next.as_image_copy(), self.offsets.as_image_copy(), self.offsets.size());
+        }
         run(encoder, COLOUR, COLS, 2);
-        run(encoder, REDUCE, 2, 1);
+        run(encoder, REDUCE, SECTORS + 1, 2);
         encoder.copy_texture_to_texture(self.gains_next.as_image_copy(), self.gains.as_image_copy(), self.gains.size());
     }
+}
+
+/// Per-frame seam alignment (experimental): on unless `INSV_ALIGN=0`.
+fn align_enabled() -> bool {
+    std::env::var("INSV_ALIGN").map_or(true, |v| v != "0")
 }

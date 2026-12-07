@@ -64,9 +64,9 @@ pub fn lens_uniforms(calib: &Calibration, fit: &calibrate::SeamFit) -> [LensUnif
         LensUniform {
             rot: rows(rot),
             proj: [l.xi as f32, l.fx as f32, l.fy as f32, (1.0 / l.sensor_size) as f32],
-            center: [l.cx as f32, l.cy as f32, 0.0, 0.0],
-            radial: [l.k[0] as f32, l.k[1] as f32, l.k[2] as f32, 0.0],
-            tangential: [l.p[0] as f32, l.p[1] as f32, 0.0, 0.0],
+            center: [l.cx as f32, l.cy as f32, l.s[2] as f32, l.s[3] as f32],
+            radial: [l.k[0] as f32, l.k[1] as f32, l.k[2] as f32, l.k4 as f32],
+            tangential: [l.p[0] as f32, l.p[1] as f32, l.s[0] as f32, l.s[1] as f32],
         }
     })
 }
@@ -338,7 +338,7 @@ impl Scene {
     pub fn calibrated(file: &Arc<Insv>) -> anyhow::Result<Self> {
         let (scene, fit) = rayon::join(|| Self::new(file), || calibrate::fit(file));
         let mut scene = scene?;
-        if let Some(fit) = fit? {
+        if let Some(fit) = fit?.filter(|_| std::env::var("INSV_NOFIT").is_err()) {
             scene.set_seam_fit(&fit);
         }
         Ok(scene)
@@ -382,7 +382,7 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target_format: wgpu::TextureFormat, size: u32) -> Self {
-        let source = format!("{}\n{}", include_str!("common.wgsl"), include_str!("view.wgsl"));
+        let source = format!("{}{}\n{}", vignette_consts(), include_str!("common.wgsl"), include_str!("view.wgsl"));
         let shader =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view"), source: wgpu::ShaderSource::Wgsl(source.into()) });
 
@@ -430,6 +430,16 @@ impl Gpu {
                 texture_entry(5),
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -525,6 +535,7 @@ impl Gpu {
             views.iter().enumerate().map(|(i, v)| wgpu::BindGroupEntry { binding: 2 + i as u32, resource: wgpu::BindingResource::TextureView(v) }),
         );
         entries.push(wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&analysis.gains_view) });
+        entries.push(wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&analysis.offsets_view) });
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("view"), layout, entries: &entries })
     }
 
@@ -669,4 +680,17 @@ mod tests {
         assert_eq!(View::NORMAL.fov_range(), 20.0..=150.0);
         assert_eq!(View::PLANET.fov_range(), 60.0..=330.0);
     }
+}
+
+/// Lens vignetting model constants for the shaders (experimental, from env):
+/// relative illumination V(θ) = 1 − a·(θ/90°)^p, θ = angle from the lens axis.
+pub(crate) fn vignette_consts() -> String {
+    let f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    format!(
+        "const VIG_A: f32 = {:?};\nconst VIG_P: f32 = {:?};\nconst ALIGN_DEBUG: f32 = {:?};\nconst ALIGN_STEP: f32 = {:?};\n",
+        f("INSV_VIG_A", 0.0),
+        f("INSV_VIG_P", 4.0),
+        f("INSV_ALIGN_DEBUG", 0.0),
+        f("INSV_ALIGN_STEP_DEG", 0.5).to_radians()
+    )
 }

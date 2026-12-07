@@ -35,14 +35,14 @@ fn view_ray(ndc: vec2f) -> vec4f {
 
 // Returns (rgb * weight, weight) for lens `k` seeing `ray`.
 fn sample_lens(k: u32, luma: texture_2d<f32>, chroma: texture_2d<f32>, ray: vec3f) -> vec4f {
-    let hit = project(u.lens[k], ray);
+    let hit = project(u.lens[k], aligned(k, ray));
     let theta = acos(clamp(hit.d.z, -1.0, 1.0));
     let w = clamp((u.blend.x - theta) / u.blend.y, 0.0, 1.0);
     if w <= 0.0 || !hit.ok {
         return vec4f(0.0);
     }
-    let yc = match_colour(k, vec3f(textureSampleLevel(luma, samp, hit.uv, 0.0).r, textureSampleLevel(chroma, samp, hit.uv, 0.0).rg - 0.5));
-    let y = yc.x;
+    let yc = match_colour(k, ray, vec3f(textureSampleLevel(luma, samp, hit.uv, 0.0).r, textureSampleLevel(chroma, samp, hit.uv, 0.0).rg - 0.5));
+    let y = min(yc.x * devignette(theta), 1.0);
     let c = yc.yz;
     // Full-range BT.709.
     let rgb = vec3f(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
@@ -59,6 +59,14 @@ fn shade(ndc: vec2f) -> vec3f {
         return vec3f(0.0);
     }
     let body = vec3f(dot(u.view0.xyz, r.xyz), dot(u.view1.xyz, r.xyz), dot(u.view2.xyz, r.xyz));
+    if ALIGN_DEBUG > 0.0 {
+        let c = seam_coords(body);
+        if abs(c.y) < 0.06 {
+            let x = c.x * f32(SECTORS) - 0.5;
+            let o = textureLoad(offsets, vec2i((i32(floor(x)) + i32(SECTORS)) % i32(SECTORS), 0), 0);
+            return vec3f(abs(o.x) / (8.0 * ALIGN_STEP), abs(o.y) / (8.0 * ALIGN_STEP), o.w);
+        }
+    }
     let a = sample_lens(0u, luma0, chroma0, body);
     let b = sample_lens(1u, luma1, chroma1, body);
     var wa = a.w;
