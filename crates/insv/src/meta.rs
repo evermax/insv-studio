@@ -45,7 +45,9 @@ impl Metadata {
         let original_path = sub(26).and_then(|r| pb::get(&r, 3)).and_then(|v| v.as_str()).map(str::to_owned);
         let imu_range = sub(65).and_then(|r| Some((pb::get(&r, 1)?.as_u64()? as f64, pb::get(&r, 2)?.as_u64()? as f64))).unwrap_or(DEFAULT_IMU_RANGE);
 
-        let calibration_raw = s(54).or_else(|| s(56));
+        // INSV_CALIB=ext (experimental): the extended calibration in field 111/112.
+        let extended = std::env::var("INSV_CALIB").is_ok_and(|v| v == "ext");
+        let calibration_raw = if extended { s(111).or_else(|| s(112)).or_else(|| s(54)) } else { s(54) }.or_else(|| s(56));
         let calibration = calibration_raw.as_deref().and_then(Calibration::parse);
 
         Ok(Self {

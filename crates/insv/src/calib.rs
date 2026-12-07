@@ -20,6 +20,7 @@ pub type Mat3 = [[f64; 3]; 3];
 pub const MAX_THETA_DEG: f64 = 100.0;
 
 const VALUES_PER_LENS: usize = 19;
+const EXT_VALUES_PER_LENS: usize = 27;
 
 #[derive(Debug, Clone)]
 pub struct Lens {
@@ -32,7 +33,11 @@ pub struct Lens {
     pub rotation_deg: Vec3,
     pub translation_m: Vec3,
     pub k: Vec3,
+    /// Extended model only (field 111): 4th radial term (r^8).
+    pub k4: f64,
     pub p: [f64; 2],
+    /// Extended model only: thin-prism terms (x: s1 r² + s2 r⁴, y: s3 r² + s4 r⁴).
+    pub s: [f64; 4],
     /// Width/height of one lens image at sensor resolution.
     pub sensor_size: f64,
 }
@@ -45,6 +50,9 @@ pub struct Calibration {
 impl Calibration {
     pub fn parse(s: &str) -> Option<Self> {
         let v: Vec<f64> = s.split('_').map(str::parse).collect::<Result<_, _>>().ok()?;
+        if v.len() >= 1 + 2 * EXT_VALUES_PER_LENS {
+            return Some(Self::parse_extended(&v));
+        }
         if v.len() < 1 + 2 * VALUES_PER_LENS {
             return None;
         }
@@ -60,11 +68,38 @@ impl Calibration {
                 rotation_deg: [l[5], l[6], l[7]],
                 translation_m: [l[8], l[9], l[10]],
                 k: [l[11], l[12], l[13]],
+                k4: 0.0,
                 p: [l[14], l[15]],
+                s: [0.0; 4],
                 sensor_size: half_w,
             }
         };
         Some(Self { lenses: [lens(0), lens(1)] })
+    }
+
+    /// The extended calibration (field 111): 27 values per lens,
+    /// `xi fx fy cx cy rx ry rz tx ty tz  k1 k2 k3 k4 _ p1 p2 s1 s2 s3 s4 _ _  W H ?`
+    /// (layout as decoded by insv-stitch; the two trailing coefficients are unknown).
+    fn parse_extended(v: &[f64]) -> Self {
+        let lens = |i: usize| {
+            let l = &v[1 + i * EXT_VALUES_PER_LENS..1 + (i + 1) * EXT_VALUES_PER_LENS];
+            let half_w = l[24] / 2.0;
+            Lens {
+                xi: l[0],
+                fx: l[1],
+                fy: l[2],
+                cx: l[3] - i as f64 * half_w,
+                cy: l[4],
+                rotation_deg: [l[5], l[6], l[7]],
+                translation_m: [l[8], l[9], l[10]],
+                k: [l[11], l[12], l[13]],
+                k4: l[14],
+                p: [l[16], l[17]],
+                s: [l[18], l[19], l[20], l[21]],
+                sensor_size: half_w,
+            }
+        };
+        Self { lenses: [lens(0), lens(1)] }
     }
 }
 
@@ -76,10 +111,12 @@ impl Lens {
         let w = d[2] / n + self.xi;
         let (x, y) = (d[0] / n / w, d[1] / n / w);
         let r2 = x * x + y * y;
-        let radial = 1.0 + r2 * (self.k[0] + r2 * (self.k[1] + r2 * self.k[2]));
+        let radial = 1.0 + r2 * (self.k[0] + r2 * (self.k[1] + r2 * (self.k[2] + r2 * self.k4)));
         let [p1, p2] = self.p;
-        let xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
-        let yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+        let [s1, s2, s3, s4] = self.s;
+        let r4 = r2 * r2;
+        let xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x) + s1 * r2 + s2 * r4;
+        let yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y + s3 * r2 + s4 * r4;
         (self.fx * xd + self.cx, self.fy * yd + self.cy)
     }
 
