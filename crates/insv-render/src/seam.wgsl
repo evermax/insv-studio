@@ -24,9 +24,10 @@ fn fs_colour(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         let phi = (f32(col) + 0.25 + 0.5 * f32(i)) / f32(COLS);
         for (var j = 0u; j < 12u; j++) {
             let beta = (-0.6 + 1.2 * (f32(j) + 0.5) / 12.0) * band();
+            // Where the view samples each lens (aligned), so both see the same thing.
             let d = seam_dir(phi, beta);
-            let h0 = project(u.lens[0], d);
-            let h1 = project(u.lens[1], d);
+            let h0 = project(u.lens[0], aligned(0u, d));
+            let h1 = project(u.lens[1], aligned(1u, d));
             if !(h0.ok && h1.ok) {
                 continue;
             }
@@ -34,6 +35,11 @@ fn fs_colour(@builtin(position) pos: vec4f) -> @location(0) vec4f {
             let y1 = textureSampleLevel(luma1, samp, h1.uv, 0.0).r * devignette(acos(clamp(h1.d.z, -1.0, 1.0)));
             // Clipped highlights say nothing about exposure.
             if max(y0, y1) > 0.97 || min(y0, y1) < 0.03 {
+                continue;
+            }
+            // Nor does something only one lens sees (a paraglider passing, a
+            // near object out of line): exposures differ by far less than this.
+            if abs(log(y0 / y1)) > 0.25 {
                 continue;
             }
             if k == 0u {

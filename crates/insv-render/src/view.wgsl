@@ -90,7 +90,23 @@ fn shade(ndc: vec2f) -> vec3f {
     if wa > 0.0 && wb > 0.0 {
         // Where the lenses disagree (something only one of them sees, or too
         // close to line up), favour one lens instead of mixing a ghost.
-        let diff = length(a.rgb / wa - b.rgb / wb);
+        // Judged over a small neighbourhood (±0.35°) so the choice is made in
+        // coherent patches rather than flickering pixel by pixel.
+        var diff = length(a.rgb / wa - b.rgb / wb);
+        let c = seam_coords(body);
+        let dt = 0.006;
+        for (var i = 0; i < 4; i++) {
+            let o = select(vec2f(0.0, select(-dt, dt, i == 3)), vec2f(select(-dt, dt, i == 1), 0.0), i < 2);
+            let d = seam_dir(c.x + o.x / TAU, c.y + o.y);
+            let ta = sample_lens(0u, luma0, chroma0, d);
+            let tb = sample_lens(1u, luma1, chroma1, d);
+            if ta.w > 0.0 && tb.w > 0.0 {
+                diff += length(ta.rgb / ta.w - tb.rgb / tb.w);
+            } else {
+                diff += length(a.rgb / wa - b.rgb / wb);
+            }
+        }
+        diff *= 0.2;
         let p = 1.0 + 12.0 * smoothstep(0.06, 0.2, diff);
         wa = pow(wa, p);
         wb = pow(wb, p);
