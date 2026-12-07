@@ -228,6 +228,11 @@ fn fs_align_fit(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         gb = mix(prev_b.xyz, solve3(m, rp), rate);
         conf = 1.0;
     }
+    if ALIGN_FIXED > 0.5 {
+        ga = ALIGN_MODEL_A;
+        gb = ALIGN_MODEL_B;
+        conf = 1.0;
+    }
     if x == ns {
         return vec4f(ga, conf);
     }

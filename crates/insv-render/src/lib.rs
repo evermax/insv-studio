@@ -692,5 +692,22 @@ pub(crate) fn vignette_consts() -> String {
         f("INSV_VIG_P", 4.0),
         f("INSV_ALIGN_DEBUG", 0.0),
         f("INSV_ALIGN_STEP_DEG", 0.5).to_radians()
+    ) + &align_model_consts()
+}
+
+/// A fixed global seam model (`INSV_ALIGN_MODEL`: dβ c0,c1,c2 then dφ c0,c1,c2
+/// in degrees, as `c0 + c1·cos(az) + c2·sin(az)`), instead of fitting it per frame.
+fn align_model_consts() -> String {
+    let v: Option<Vec<f32>> = std::env::var("INSV_ALIGN_MODEL")
+        .ok()
+        .and_then(|s| s.split(',').map(|x| x.trim().parse::<f32>().ok().map(f32::to_radians)).collect::<Option<Vec<_>>>())
+        .filter(|v| v.len() == 6);
+    let (fixed, v) = match v {
+        Some(v) => (1.0, v),
+        None => (0.0, vec![0.0; 6]),
+    };
+    format!(
+        "const ALIGN_FIXED: f32 = {fixed:?};\nconst ALIGN_MODEL_A: vec3f = vec3f({:?}, {:?}, {:?});\nconst ALIGN_MODEL_B: vec3f = vec3f({:?}, {:?}, {:?});\n",
+        v[0], v[1], v[2], v[3], v[4], v[5]
     )
 }
