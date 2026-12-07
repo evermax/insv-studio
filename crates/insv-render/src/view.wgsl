@@ -41,12 +41,42 @@ fn sample_lens(k: u32, luma: texture_2d<f32>, chroma: texture_2d<f32>, ray: vec3
     if w <= 0.0 || !hit.ok {
         return vec4f(0.0);
     }
-    let yc = match_colour(k, ray, vec3f(textureSampleLevel(luma, samp, hit.uv, 0.0).r, textureSampleLevel(chroma, samp, hit.uv, 0.0).rg - 0.5));
-    let y = min(yc.x * devignette(theta), 1.0);
-    let c = yc.yz;
-    // Full-range BT.709.
-    let rgb = vec3f(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
-    return vec4f(rgb * w, w);
+    return vec4f(lens_rgb(k, luma, chroma, ray).rgb * w, w);
+}
+
+// Two-band blend across the seam (|β| < LOW_BAND, both lenses seeing it): the
+// coarse colour (a ~1° low-pass) of both lenses always crossfades smoothly over
+// the whole band, so a remaining colour difference becomes a gradient; only the
+// detail on top crossfades narrowly and, where the lenses disagree on it
+// (something only one sees, or too close to line up), comes from one lens.
+const NEAR_R: f32 = 0.006;
+fn two_band(body: vec3f, c: vec2f, a0: vec3f, a1: vec3f) -> vec3f {
+    let l0 = low_pass(0u, c);
+    let l1 = low_pass(1u, c);
+    let d0 = a0 - l0;
+    let d1 = a1 - l1;
+    // Disagreement on detail only, over a small neighbourhood (coherent choice).
+    var diff = length(d0 - d1);
+    for (var i = 0; i < 4; i++) {
+        let o = select(vec2f(0.0, select(-NEAR_R, NEAR_R, i == 3)), vec2f(select(-NEAR_R, NEAR_R, i == 1), 0.0), i < 2);
+        let d = seam_dir(c.x + o.x / TAU, c.y + o.y);
+        let t0 = lens_rgb(0u, luma0, chroma0, d);
+        let t1 = lens_rgb(1u, luma1, chroma1, d);
+        diff += select(length(d0 - d1), length((t0.rgb - l0) - (t1.rgb - l1)), t0.w > 0.0 && t1.w > 0.0);
+    }
+    diff *= 0.2;
+    let half = 0.5 * u.blend.y;
+    var wa = clamp((c.y + half) / (2.0 * half), 0.0, 1.0);
+    var wb = 1.0 - wa;
+    let p = 1.0 + DEGHOST * smoothstep(0.06, 0.2, diff);
+    if ALIGN_DEBUG > 0.5 && ALIGN_DEBUG < 1.5 && abs(c.y) >= 0.06 {
+        return mix(vec3f(0.0, 0.0, 0.6), vec3f(1.0, 0.2, 0.0), (p - 1.0) / max(DEGHOST, 1e-3));
+    }
+    wa = pow(wa, p);
+    wb = pow(wb, p);
+    let detail = (d0 * wa + d1 * wb) / max(wa + wb, 1e-6);
+    let low = mix(l1, l0, smoothstep(-LOW_BAND, LOW_BAND, c.y));
+    return clamp(low + detail, vec3f(0.0), vec3f(1.0));
 }
 
 fn srgb_to_linear(c: vec3f) -> vec3f {
@@ -83,6 +113,16 @@ fn shade(ndc: vec2f) -> vec3f {
             return vec3f(0.5 + 0.5 * o.x / (8.0 * ALIGN_STEP), 0.5 + 0.5 * o.y / (8.0 * ALIGN_STEP), o.w);
         }
     }
+    if TWO_BAND > 0.5 {
+        let c = seam_coords(body);
+        if abs(c.y) < LOW_BAND {
+            let a0 = lens_rgb(0u, luma0, chroma0, body);
+            let a1 = lens_rgb(1u, luma1, chroma1, body);
+            if a0.w > 0.0 && a1.w > 0.0 {
+                return two_band(body, c, a0.rgb, a1.rgb);
+            }
+        }
+    }
     let a = sample_lens(0u, luma0, chroma0, body);
     let b = sample_lens(1u, luma1, chroma1, body);
     var wa = a.w;
@@ -107,7 +147,10 @@ fn shade(ndc: vec2f) -> vec3f {
             }
         }
         diff *= 0.2;
-        let p = 1.0 + 12.0 * smoothstep(0.06, 0.2, diff);
+        let p = 1.0 + DEGHOST * smoothstep(0.06, 0.2, diff);
+        if ALIGN_DEBUG > 0.5 && ALIGN_DEBUG < 1.5 && abs(seam_coords(body).y) >= 0.06 {
+            return mix(vec3f(0.0, 0.0, 0.6), vec3f(1.0, 0.2, 0.0), (p - 1.0) / max(DEGHOST, 1e-3));
+        }
         wa = pow(wa, p);
         wb = pow(wb, p);
     }

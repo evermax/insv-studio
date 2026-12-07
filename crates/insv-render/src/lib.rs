@@ -428,6 +428,7 @@ impl Gpu {
                 texture_entry(3),
                 texture_entry(4),
                 texture_entry(5),
+                texture_entry(8),
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -536,6 +537,7 @@ impl Gpu {
         );
         entries.push(wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&analysis.gains_view) });
         entries.push(wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&analysis.offsets_view) });
+        entries.push(wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&analysis.lowpass_view) });
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("view"), layout, entries: &entries })
     }
 
@@ -687,11 +689,13 @@ mod tests {
 pub(crate) fn vignette_consts() -> String {
     let f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     format!(
-        "const VIG_A: f32 = {:?};\nconst VIG_P: f32 = {:?};\nconst ALIGN_DEBUG: f32 = {:?};\nconst ALIGN_STEP: f32 = {:?};\n",
+        "const VIG_A: f32 = {:?};\nconst VIG_P: f32 = {:?};\nconst ALIGN_DEBUG: f32 = {:?};\nconst ALIGN_STEP: f32 = {:?};\nconst DEGHOST: f32 = {:?};\nconst TWO_BAND: f32 = {:?};\n",
         f("INSV_VIG_A", 0.0),
         f("INSV_VIG_P", 4.0),
         f("INSV_ALIGN_DEBUG", 0.0),
-        f("INSV_ALIGN_STEP_DEG", 0.5).to_radians()
+        f("INSV_ALIGN_STEP_DEG", 0.5).to_radians(),
+        f("INSV_DEGHOST", 12.0),
+        f("INSV_TWO_BAND", 1.0)
     ) + &align_model_consts()
 }
 

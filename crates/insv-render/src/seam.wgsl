@@ -259,3 +259,30 @@ fn fs_align_fit(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     }
     return vec4f(model + local, v.z, conf);
 }
+
+// Low-passed colour of lens y / LOW_ROWS at the seam grid point: 9 taps over
+// ~LOW_R, only where both lenses see it (so both bands average the same area).
+@fragment
+fn fs_lowpass(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let k = u32(pos.y) / LOW_ROWS;
+    let row = f32(u32(pos.y) % LOW_ROWS);
+    let c = vec2f(pos.x / f32(LOW_COLS), (row / f32(LOW_ROWS - 1u) * 2.0 - 1.0) * LOW_BAND);
+    var acc = vec3f(0.0);
+    var n = 0.0;
+    for (var i = 0; i < 9; i++) {
+        let ang = TAU * f32(i) / 8.0;
+        let r = select(LOW_R, 0.0, i == 8);
+        let d = seam_dir(c.x + cos(ang) * r / TAU, c.y + sin(ang) * r);
+        let t0 = lens_rgb(0u, luma0, chroma0, d);
+        let t1 = lens_rgb(1u, luma1, chroma1, d);
+        if t0.w > 0.0 && t1.w > 0.0 {
+            acc += select(t1.rgb, t0.rgb, k == 0u);
+            n += 1.0;
+        }
+    }
+    if n == 0.0 {
+        let d = seam_dir(c.x, c.y);
+        return vec4f(select(lens_rgb(1u, luma1, chroma1, d).rgb, lens_rgb(0u, luma0, chroma0, d).rgb, k == 0u), 1.0);
+    }
+    return vec4f(acc / n, 1.0);
+}

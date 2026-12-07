@@ -12,6 +12,9 @@ pub const COLS: u32 = 512;
 pub const SECTORS: u32 = 32;
 /// Seam alignment search: candidate offsets per axis (must match `common.wgsl`).
 pub const ALIGN_N: u32 = 17;
+/// Seam low-pass grid (must match `common.wgsl`).
+pub const LOW_COLS: u32 = 1024;
+pub const LOW_ROWS: u32 = 48;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -28,6 +31,9 @@ pub(crate) struct Analysis {
     pub offsets_view: wgpu::TextureView,
     offsets: wgpu::Texture,
     offsets_next: wgpu::Texture,
+    pub lowpass_view: wgpu::TextureView,
+    lowpass: wgpu::Texture,
+    lowpass_next: wgpu::Texture,
     targets: [wgpu::TextureView; PASSES],
     pipelines: [wgpu::RenderPipeline; PASSES],
     inputs: [wgpu::BindGroup; PASSES],
@@ -41,7 +47,8 @@ const REDUCE: usize = 1;
 const ALIGN: usize = 2;
 const ALIGN_REDUCE: usize = 3;
 const ALIGN_FIT: usize = 4;
-const PASSES: usize = 5;
+const LOWPASS: usize = 5;
+const PASSES: usize = 6;
 
 impl Analysis {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, view_layout: &wgpu::BindGroupLayout) -> Self {
@@ -84,6 +91,8 @@ impl Analysis {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((SECTORS + 2) * 16), rows_per_image: Some(1) },
             offsets.size(),
         );
+        let lowpass = texture("seam low-pass", F::Rgba16Float, LOW_COLS, 2 * LOW_ROWS, U::COPY_DST);
+        let lowpass_next = texture("seam low-pass next", F::Rgba16Float, LOW_COLS, 2 * LOW_ROWS, U::COPY_SRC);
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
 
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -126,7 +135,7 @@ impl Analysis {
         // The colour pass reads no input (but its bind group needs a texture
         // other than its target); the reduction reads its statistics.
         let unused = texture("unused input", F::Rgba32Float, 1, 1, U::empty());
-        let inputs = [input(&unused), input(&stats), input(&unused), input(&cost), input(&measured)];
+        let inputs = [input(&unused), input(&stats), input(&unused), input(&cost), input(&measured), input(&unused)];
 
         let source = format!("{}{}\n{}", crate::vignette_consts(), include_str!("common.wgsl"), include_str!("seam.wgsl"));
         let shader =
@@ -160,8 +169,9 @@ impl Analysis {
             pipeline("fs_align", F::Rgba32Float),
             pipeline("fs_align_reduce", F::Rgba32Float),
             pipeline("fs_align_fit", F::Rgba32Float),
+            pipeline("fs_lowpass", F::Rgba16Float),
         ];
-        let targets = [view(&stats), view(&gains_next), view(&cost), view(&measured), view(&offsets_next)];
+        let targets = [view(&stats), view(&gains_next), view(&cost), view(&measured), view(&offsets_next), view(&lowpass_next)];
         Self {
             gains_view: view(&gains),
             gains,
@@ -169,6 +179,9 @@ impl Analysis {
             offsets_view: view(&offsets),
             offsets,
             offsets_next,
+            lowpass_view: view(&lowpass),
+            lowpass,
+            lowpass_next,
             targets,
             pipelines,
             inputs,
@@ -210,6 +223,8 @@ impl Analysis {
         run(encoder, COLOUR, COLS, 2);
         run(encoder, REDUCE, SECTORS + 1, 2);
         encoder.copy_texture_to_texture(self.gains_next.as_image_copy(), self.gains.as_image_copy(), self.gains.size());
+        run(encoder, LOWPASS, LOW_COLS, 2 * LOW_ROWS);
+        encoder.copy_texture_to_texture(self.lowpass_next.as_image_copy(), self.lowpass.as_image_copy(), self.lowpass.size());
     }
 }
 

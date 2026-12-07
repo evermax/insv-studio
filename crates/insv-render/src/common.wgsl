@@ -51,6 +51,8 @@ struct Uniforms {
 @group(0) @binding(6) var gains: texture_2d<f32>;
 // Per-sector seam alignment: (dβ, dφ in radians, confidence, valid) at x = sector.
 @group(0) @binding(7) var offsets: texture_2d<f32>;
+// Low-passed colour of each lens around the seam (see `low_pass`).
+@group(0) @binding(8) var lowpass: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const TAU: f32 = 6.2831853;
@@ -181,4 +183,31 @@ fn aligned(k: u32, body: vec3f) -> vec3f {
     let model = seam_model(c.x);
     let o = (model * fade_global + (seam_offset(c.x) - model) * fade_local) * select(0.5, -0.5, k == 0u);
     return seam_dir(c.x + o.y / TAU, c.y + o.x);
+}
+
+// Colour-matched rgb of lens `k` seeing `ray` (aligned), w = 1 if it sees it.
+fn lens_rgb(k: u32, luma: texture_2d<f32>, chroma: texture_2d<f32>, ray: vec3f) -> vec4f {
+    let hit = project(u.lens[k], aligned(k, ray));
+    if !hit.ok {
+        return vec4f(0.0);
+    }
+    let theta = acos(clamp(hit.d.z, -1.0, 1.0));
+    let yc = match_colour(k, ray, vec3f(textureSampleLevel(luma, samp, hit.uv, 0.0).r, textureSampleLevel(chroma, samp, hit.uv, 0.0).rg - 0.5));
+    let y = min(yc.x * devignette(theta), 1.0);
+    let c = yc.yz;
+    // Full-range BT.709.
+    return vec4f(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x, 1.0);
+}
+
+// Seam band low-pass grid: LOW_COLS azimuths × LOW_ROWS elevations in
+// ±LOW_BAND per lens (lens 1's rows below lens 0's), each a ~LOW_R blur.
+const LOW_BAND: f32 = 0.14;
+const LOW_R: f32 = 0.0175;
+const LOW_COLS: u32 = 1024u;
+const LOW_ROWS: u32 = 48u;
+
+fn low_pass(k: u32, c: vec2f) -> vec3f {
+    let row = (c.y / LOW_BAND * 0.5 + 0.5) * f32(LOW_ROWS - 1u) + 0.5;
+    let v = (f32(k * LOW_ROWS) + clamp(row, 0.5, f32(LOW_ROWS) - 0.5)) / f32(2u * LOW_ROWS);
+    return textureSampleLevel(lowpass, samp, vec2f(c.x, v), 0.0).rgb;
 }
