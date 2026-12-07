@@ -19,11 +19,18 @@ use crate::{
 const IMU_TO_BODY: Mat3 = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
 
 /// Time constant of the zero-phase low-pass on the accelerometer's up vector.
-const TILT_TIME_CONSTANT_S: f64 = 1.0;
+/// Long enough to average out centripetal acceleration over a sustained turn
+/// (a paraglider thermalling circle takes ~20 s): with 1 s the horizon leaned
+/// 20–45° into turns; the gyro holds the tilt in between.
+const TILT_TIME_CONSTANT_S: f64 = 10.0;
 /// Accelerometer samples further than this from 1 g are trusted less.
 const ACCEL_TOLERANCE_G: f64 = 0.15;
 
 const UP: Vec3 = [0.0, -1.0, 0.0];
+
+/// Exposures the X5 logs before the first video frame (5 in every clip that
+/// records the first frame's time).
+const X5_PREROLL_EXPOSURES: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quat {
@@ -210,8 +217,13 @@ pub struct Motion {
 impl Motion {
     pub fn from_insv(file: &Insv) -> Result<Option<Self>> {
         let imu = file.imu()?;
-        let Some(first) = file.meta.first_frame_us else { return Ok(None) };
         let exposures = file.exposures(0)?;
+        // Older firmware (e.g. X5 v1.8.x) doesn't record the first frame's
+        // time in the metadata; the exposure list still has every frame,
+        // after the pre-roll the X5 always records.
+        let Some(first) = file.meta.first_frame_us.or_else(|| exposures.get(X5_PREROLL_EXPOSURES).map(|e| e.t_us)) else {
+            return Ok(None);
+        };
         let preroll = exposures.iter().take_while(|e| e.t_us < first).count();
         let frame_count = file.video_tracks().map(|t| t.samples.len()).min().unwrap_or(0);
         let frame_us = file.video_tracks().next().map_or(0.0, |t| t.duration_s() * 1e6 / t.samples.len().max(1) as f64);
@@ -236,6 +248,11 @@ impl Motion {
             gyro_q.push(q);
         }
 
+        // Experimental tuning (env): tilt time constant and turn-rate gate.
+        let env_f = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let tilt_tau = env_f("INSV_TILT_TAU", TILT_TIME_CONSTANT_S);
+        let turn_dps = env_f("INSV_TURN_DPS", 0.0);
+
         // 2. Accelerometer "up" in the integrated frame, weighted by how close
         //    the reading is to pure gravity, low-passed without phase lag.
         let mut up: Vec<(Vec3, f64)> = imu
@@ -244,13 +261,19 @@ impl Motion {
             .map(|(s, q)| {
                 let a = to_body(s.accel);
                 let g = norm(a);
-                let weight = (-((g - 1.0) / ACCEL_TOLERANCE_G).powi(2)).exp();
+                let mut weight = (-((g - 1.0) / ACCEL_TOLERANCE_G).powi(2)).exp();
+                // While turning, the accelerometer's "down" leans into the
+                // turn (centripetal acceleration): trust the gyro instead.
+                if turn_dps > 0.0 {
+                    let rate = norm(to_body(s.gyro));
+                    weight *= (-(rate / turn_dps).powi(2)).exp();
+                }
                 (scale(q.rotate(scale(a, 1.0 / g.max(1e-6))), weight), weight)
             })
             .collect();
         let alpha = |i: usize| {
             let dt = (imu[i].t_us.abs_diff(imu[i - 1].t_us)) as f64 / 1e6;
-            dt / (TILT_TIME_CONSTANT_S + dt)
+            dt / (tilt_tau + dt)
         };
         for pass in 0..2 {
             let order: Box<dyn Iterator<Item = usize>> = if pass == 0 { Box::new(1..up.len()) } else { Box::new((0..up.len() - 1).rev()) };
