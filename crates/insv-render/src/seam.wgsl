@@ -182,9 +182,20 @@ fn fs_align_reduce(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 // the previous model (so a few sectors can't swing it), and smoothed slowly in
 // time. Sectors keep a local residual on top, bounded and faded where unmeasured.
 const FIT_PRIOR: f32 = 2.0;
-const FIT_RATE: f32 = 0.05;
+const FIT_RATE: f32 = ALIGN_FIT_RATE;
 const LOCAL_RATE: f32 = 0.25;
 const LOCAL_RELEASE: f32 = 0.06;
+// Calm: a change smaller than CALM0 (measurement noise) is followed at
+// CALM_FLOOR of the rate, one beyond CALM1 (something really moved) at full rate.
+const CALM0: f32 = 0.0017; // 0.1°
+const CALM1: f32 = 0.0087; // 0.5°
+const CALM_FLOOR: f32 = 0.12;
+fn calm(rate: f32, change: f32) -> f32 {
+    if ALIGN_CALM < 0.5 {
+        return rate;
+    }
+    return rate * mix(CALM_FLOOR, 1.0, smoothstep(CALM0, CALM1, change));
+}
 const MAX_LOCAL: f32 = 0.026; // 1.5°
 
 fn solve3(m: mat3x3f, b: vec3f) -> vec3f {
@@ -229,9 +240,14 @@ fn fs_align_fit(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     var gb = prev_b.xyz;
     var conf = prev_a.w;
     if count >= 6.0 || (!fresh && count >= 1.0) {
-        let rate = select(FIT_RATE, 1.0, fresh);
-        ga = mix(prev_a.xyz, solve3(m, rb), rate);
-        gb = mix(prev_b.xyz, solve3(m, rp), rate);
+        let na = solve3(m, rb);
+        let nb = solve3(m, rp);
+        // Largest change of the model anywhere around the seam (bounded by the
+        // coefficient changes).
+        let change = abs(na.x - prev_a.x) + length(na.yz - prev_a.yz) + abs(nb.x - prev_b.x) + length(nb.yz - prev_b.yz);
+        let rate = select(calm(FIT_RATE, change), 1.0, fresh);
+        ga = mix(prev_a.xyz, na, rate);
+        gb = mix(prev_b.xyz, nb, rate);
         conf = 1.0;
     }
     if ALIGN_FIXED > 0.5 {
@@ -255,7 +271,8 @@ fn fs_align_fit(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let v = textureLoad(input, vec2i(x, 0), 0);
     var local = mix(prev_local, vec2f(0.0), LOCAL_RELEASE);
     if v.w > 0.5 {
-        local = mix(prev_local, clamp(v.xy - model, vec2f(-MAX_LOCAL), vec2f(MAX_LOCAL)), select(LOCAL_RATE, 1.0, fresh));
+        let goal = clamp(v.xy - model, vec2f(-MAX_LOCAL), vec2f(MAX_LOCAL));
+        local = mix(prev_local, goal, select(calm(LOCAL_RATE, length(goal - prev_local)), 1.0, fresh));
     }
     return vec4f(model + local, v.z, conf);
 }

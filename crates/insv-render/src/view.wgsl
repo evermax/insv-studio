@@ -85,17 +85,22 @@ fn srgb_to_linear(c: vec3f) -> vec3f {
 
 fn shade(ndc: vec2f) -> vec3f {
     if ALIGN_DEBUG > 1.5 {
-        // Data image: column = sector; rows from the top: dβ, dφ (0.5 ± offset/±4 steps·…),
-        // confidence weight, and a reference ramp for undoing the output transfer.
+        // Data image: column = sector; rows: dβ, dφ, both ×8 finer (wrapping),
+        // confidence, and a reference ramp for undoing the output transfer.
         let s = clamp(i32((ndc.x * 0.5 + 0.5) * f32(SECTORS)), 0, i32(SECTORS) - 1);
-        let row = clamp(i32((0.5 - ndc.y * 0.5) * 4.0), 0, 3);
+        let row = clamp(i32((0.5 - ndc.y * 0.5) * 6.0), 0, 5);
         let o = textureLoad(offsets, vec2i(s, 0), 0);
         let range = 8.0 * ALIGN_STEP;
+        let vb = 0.5 + 0.5 * o.x / range;
+        let vp = 0.5 + 0.5 * o.y / range;
         var v = 0.0;
         switch row {
-            case 0: { v = 0.5 + 0.5 * o.x / range; }
-            case 1: { v = 0.5 + 0.5 * o.y / range; }
-            case 2: { v = o.w; }
+            case 0: { v = vb; }
+            case 1: { v = vp; }
+            // ×8 finer, wrapping (resolved with the coarse rows).
+            case 2: { v = fract(vb * 8.0); }
+            case 3: { v = fract(vp * 8.0); }
+            case 4: { v = o.w; }
             default: { v = (f32(s) + 0.5) / f32(SECTORS); }
         }
         return vec3f(clamp(v, 0.0, 1.0));
